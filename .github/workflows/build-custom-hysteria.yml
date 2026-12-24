@@ -1,0 +1,244 @@
+name: Build Custom (Hysteria)
+
+on:
+  workflow_dispatch:
+    inputs:
+      android_variant:
+        description: Android build type
+        type: choice
+        options: [release, debug]
+        default: release
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows x64 (NSIS)
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ./src-tauri -> target
+      - run: npm ci
+      - name: Fetch sing-box sidecar binaries
+        run: node scripts/fetch-sing-box.mjs --targets x86_64-pc-windows-msvc
+      - name: Build NSIS installer
+        run: npm run tauri -- build --target x86_64-pc-windows-msvc --bundles nsis --config src-tauri/tauri.desktop.conf.json --ci
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-x64-nsis
+          path: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+
+  android:
+    name: Android APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      NDK_VERSION: 28.2.13676358
+      BUILD_TOOLS: 36.0.0
+      SINGBOX_ANDROID_ABIS: arm64-v8a
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: z
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+      CARGO_PROFILE_RELEASE_PANIC: abort
+      CARGO_PROFILE_RELEASE_STRIP: "true"
+      APK_VARIANT: ${{ inputs.android_variant }}
+      KEYSTORE_PASS: diehao-local-2026
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25.x'
+          cache-dependency-path: src-tauri/mobile-sing-box/go.sum
+      - name: Install Android SDK and NDK
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;$BUILD_TOOLS" "ndk;$NDK_VERSION"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ./src-tauri -> target
+      - run: npm ci
+      - run: npm run tauri -- android init --ci --skip-targets-install
+      - name: Set localized Android launcher name
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+          res_dir = pathlib.Path("src-tauri/gen/android/app/src/main/res")
+          en_strings = res_dir / "values" / "strings.xml"
+          txt = en_strings.read_text(encoding="utf-8")
+          for key in ("app_name", "main_activity_title"):
+              txt = re.sub(
+                  rf'(<string name="{key}">)[^<]*(</string>)',
+                  r'\1Diehao\2',
+                  txt,
+              )
+          en_strings.write_text(txt, encoding="utf-8")
+          zh_dir = res_dir / "values-zh"
+          zh_dir.mkdir(parents=True, exist_ok=True)
+          zh_txt = txt
+          for key in ("app_name", "main_activity_title"):
+              zh_txt = re.sub(
+                  rf'(<string name="{key}">)[^<]*(</string>)',
+                  r'\1叠号\2',
+                  zh_txt,
+              )
+          (zh_dir / "strings.xml").write_text(zh_txt, encoding="utf-8")
+          PY
+      - name: Pin Android compileSdk/targetSdk to 36
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+          p = pathlib.Path("src-tauri/gen/android/app/build.gradle.kts")
+          txt = p.read_text(encoding="utf-8")
+          txt = re.sub(r"\bcompileSdk\s*=\s*\d+", "compileSdk = 36", txt)
+          txt = re.sub(r"\btargetSdk\s*=\s*\d+", "targetSdk = 36", txt)
+          if "isMinifyEnabled = true" not in txt:
+              txt = txt.replace(
+                  'getByName("release") {',
+                  'getByName("release") {\n            isMinifyEnabled = true\n            isShrinkResources = true',
+                  1,
+              )
+          if "useLegacyPackaging" in txt:
+              txt = re.sub(r"useLegacyPackaging\s*=\s*true", "useLegacyPackaging = false", txt)
+          else:
+              txt = txt.replace(
+                  "    compileOptions {",
+                  "    packaging {\n        jniLibs {\n            useLegacyPackaging = false\n        }\n    }\n    compileOptions {",
+                  1,
+              )
+          p.write_text(txt, encoding="utf-8")
+          PY
+      - name: Prepare signing keystore
+        run: |
+          umask 077
+          if [ -f .github/android-release.keystore.b64 ]; then
+            base64 -d .github/android-release.keystore.b64 > "$RUNNER_TEMP/build.keystore"
+            echo "使用仓库内置签名密钥"
+          else
+            keytool -genkeypair -keystore "$RUNNER_TEMP/build.keystore" -storetype JKS \
+              -alias diehao -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$KEYSTORE_PASS" -keypass "$KEYSTORE_PASS" \
+              -dname "CN=Diehao Local Build, O=Diehao, C=CN"
+            base64 -w0 "$RUNNER_TEMP/build.keystore" > "$GITHUB_WORKSPACE/keystore-generated.b64"
+            echo "本次使用临时生成的签名密钥（已作为 artifact 输出，便于下次固定）"
+          fi
+      - name: Build test APK
+        if: env.APK_VARIANT == 'debug'
+        run: |
+          ok=0
+          for attempt in 1 2 3; do
+            if npm run tauri -- android build --debug --apk --target aarch64 --ci; then
+              ok=1
+              break
+            fi
+            echo "Android debug APK build failed on attempt $attempt, retrying..." >&2
+            sleep 20
+          done
+          if [ "$ok" -ne 1 ]; then
+            exit 1
+          fi
+          debug_apk=$(find src-tauri/gen/android/app/build/outputs/apk -path '*/debug/*.apk' | head -n 1)
+          : "${debug_apk:?Missing debug APK}"
+          cp "$debug_apk" "$RUNNER_TEMP/account-manager-debug.apk"
+      - name: Build release APK
+        if: env.APK_VARIANT == 'release'
+        run: |
+          ok=0
+          for attempt in 1 2 3; do
+            if npm run tauri -- android build --apk --target aarch64 --ci; then
+              ok=1
+              break
+            fi
+            echo "Android release APK build failed on attempt $attempt, retrying..." >&2
+            sleep 20
+          done
+          if [ "$ok" -ne 1 ]; then
+            exit 1
+          fi
+      - name: Sign release APK
+        if: env.APK_VARIANT == 'release'
+        run: |
+          umask 077
+          aligned="$RUNNER_TEMP/account-manager-aligned.apk"
+          unsigned=$(find src-tauri/gen/android/app/build/outputs/apk -path '*/release/*-unsigned.apk' | head -n 1)
+          : "${unsigned:?Missing unsigned APK}"
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS/zipalign" -P 16 -f 4 "$unsigned" "$aligned"
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" sign \
+            --ks "$RUNNER_TEMP/build.keystore" --ks-key-alias diehao \
+            --ks-pass env:KEYSTORE_PASS --key-pass env:KEYSTORE_PASS \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "$RUNNER_TEMP/account-manager-release.apk" \
+            "$aligned"
+      - name: Verify APK signature
+        run: |
+          apk=$(find "$RUNNER_TEMP" -maxdepth 1 -name 'account-manager-*.apk' | head -n 1)
+          : "${apk:?Missing built APK}"
+          if [ "$APK_VARIANT" = "release" ]; then
+            verify_out=$("$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify --min-sdk-version 23 --verbose "$apk")
+            echo "$verify_out"
+            echo "$verify_out" | grep -q "Verified using v1 scheme (JAR signing): true"
+            echo "$verify_out" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true"
+            echo "$verify_out" | grep -q "Verified using v3 scheme (APK Signature Scheme v3): true"
+          else
+            "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify --verbose "$apk"
+          fi
+          python3 - "$apk" <<'PY'
+          import struct, sys, zipfile
+          apk = sys.argv[1]
+          with zipfile.ZipFile(apk) as zf:
+              for info in zf.infolist():
+                  if not (info.filename.startswith("lib/arm64-v8a/") and info.filename.endswith(".so")):
+                      continue
+                  data = zf.read(info.filename)
+                  e_phoff = struct.unpack_from("<Q", data, 32)[0]
+                  e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+                  aligns = []
+                  for i in range(e_phnum):
+                      off = e_phoff + i * e_phentsize
+                      p_type, _, _, _, _, _, _, p_align = struct.unpack_from("<IIQQQQQQ", data, off)
+                      if p_type == 1:
+                          aligns.append(p_align)
+                  print(f"ELF {info.filename}: compress={info.compress_type} PT_LOAD aligns={aligns}")
+                  if not aligns or any(a < 16384 for a in aligns):
+                      raise SystemExit(f"16KB alignment check failed for {info.filename}: {aligns}")
+          PY
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-${{ env.APK_VARIANT }}
+          path: ${{ runner.temp }}/account-manager-*.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: env.APK_VARIANT == 'release'
+        with:
+          name: android-keystore-backup
+          path: keystore-generated.b64
+          if-no-files-found: ignore
