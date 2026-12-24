@@ -749,6 +749,47 @@ fn convert_clash_proxy_to_node(obj: &Value) -> Option<SubscriptionNode> {
       }
       Some(make_node("hysteria2", name, server, port, Value::Object(out)))
     }
+    "hysteria" => {
+      let auth = obj
+        .get("auth-str")
+        .or_else(|| obj.get("auth_str"))
+        .or_else(|| obj.get("auth"))
+        .or_else(|| obj.get("password"))
+        .and_then(val_as_str)
+        .unwrap_or_default();
+      let sni = obj
+        .get("sni")
+        .or_else(|| obj.get("servername"))
+        .or_else(|| obj.get("peer"))
+        .and_then(val_as_str)
+        .unwrap_or_else(|| server.clone());
+      let mut out = serde_json::Map::new();
+      out.insert("type".to_string(), json!("hysteria"));
+      out.insert("server".to_string(), json!(server));
+      out.insert("server_port".to_string(), json!(port));
+      if !auth.trim().is_empty() {
+        out.insert("auth_str".to_string(), json!(auth));
+      }
+      let parse_mbps = |v: &Value| -> Option<u64> {
+        if let Some(n) = v.as_u64() {
+          return (n > 0).then_some(n);
+        }
+        val_as_str(v).and_then(|s| {
+          let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+          digits.parse::<u64>().ok().filter(|n| *n > 0)
+        })
+      };
+      if let Some(up) = obj.get("up").and_then(parse_mbps) {
+        out.insert("up_mbps".to_string(), json!(up));
+      }
+      if let Some(down) = obj.get("down").and_then(parse_mbps) {
+        out.insert("down_mbps".to_string(), json!(down));
+      }
+      if let Some(tls) = build_tls_object(true, Some(sni), skip_cert, alpn, None, None, None) {
+        out.insert("tls".to_string(), tls);
+      }
+      Some(make_node("hysteria", name, server, port, Value::Object(out)))
+    }
     "anytls" => {
       let password = obj.get("password").and_then(val_as_str)?;
       let sni = obj
@@ -984,7 +1025,7 @@ fn parse_uri_line(raw_line: &str) -> Option<SubscriptionNode> {
   let port = parsed
     .port_or_known_default()
     .or_else(|| match scheme.as_str() {
-      "anytls" | "trojan" | "hysteria2" | "hy2" | "tuic" => Some(443),
+      "anytls" | "trojan" | "hysteria" | "hysteria2" | "hy2" | "tuic" => Some(443),
       _ => None,
     })?;
   let name = parsed
@@ -1100,6 +1141,46 @@ fn parse_uri_line(raw_line: &str) -> Option<SubscriptionNode> {
         out.insert("tls".to_string(), tls);
       }
       Some(make_node("hysteria2", name, server, port, Value::Object(out)))
+    }
+    "hysteria" => {
+      let auth = q
+        .get("auth")
+        .or_else(|| q.get("auth-str"))
+        .or_else(|| q.get("auth_str"))
+        .cloned()
+        .unwrap_or_else(|| extract_uri_password(&parsed));
+      let mut out = serde_json::Map::new();
+      out.insert("type".to_string(), json!("hysteria"));
+      out.insert("server".to_string(), json!(server));
+      out.insert("server_port".to_string(), json!(port));
+      if !auth.trim().is_empty() {
+        out.insert("auth_str".to_string(), json!(auth));
+      }
+      let parse_mbps = |v: Option<&String>| -> Option<u64> {
+        v.and_then(|s| {
+          let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+          digits.parse::<u64>().ok()
+        })
+        .filter(|n| *n > 0)
+      };
+      if let Some(up) = parse_mbps(q.get("upmbps").or_else(|| q.get("up"))) {
+        out.insert("up_mbps".to_string(), json!(up));
+      }
+      if let Some(down) = parse_mbps(q.get("downmbps").or_else(|| q.get("down"))) {
+        out.insert("down_mbps".to_string(), json!(down));
+      }
+      if let Some(tls) = build_tls_object(
+        true,
+        sni.or_else(|| Some(server.clone())),
+        insecure,
+        alpn,
+        None,
+        None,
+        None,
+      ) {
+        out.insert("tls".to_string(), tls);
+      }
+      Some(make_node("hysteria", name, server, port, Value::Object(out)))
     }
     "tuic" => {
       let uuid = percent_decode(parsed.username());
@@ -1241,6 +1322,7 @@ pub fn parse_subscription_content(raw: &str) -> Result<Vec<SubscriptionNode>, St
               | "vless"
               | "shadowsocks"
               | "trojan"
+              | "hysteria"
               | "hysteria2"
               | "tuic"
               | "anytls"
