@@ -28,12 +28,23 @@ jobs:
           merge-multiple: true
       - name: Normalize file names
         run: |
+          set -euo pipefail
+          ls -lR dist
           mkdir -p out
           exe=$(find dist -name '*.exe' | head -n 1)
-          apk=$(find dist -path '*apk*' -name '*.apk' -o -name 'account-manager-*.apk' | head -n 1)
+          apk=$(find dist -name 'account-manager-release.apk' -o -name 'account-manager-debug.apk' | head -n 1)
+          if [ -z "$apk" ]; then
+            apk=$(find dist -name '*.apk' ! -name '*aligned*' ! -name '*unsigned*' | head -n 1)
+          fi
           if [ -n "$exe" ]; then cp "$exe" out/account-manager-windows-x64-setup.exe; fi
-          if [ -z "$apk" ]; then apk=$(find dist -name '*.apk' | head -n 1); fi
           if [ -n "$apk" ]; then cp "$apk" out/account-manager-android-release.apk; fi
+          if [ -f out/account-manager-android-release.apk ]; then
+            if ! tail -c 1048576 out/account-manager-android-release.apk | grep -aq 'APK Sig Block 42'; then
+              echo "选中 APK 没有签名块，拒绝发布" >&2
+              exit 1
+            fi
+            echo "APK 签名块确认存在"
+          fi
           ls -l out
       - name: Create release
         env:
@@ -42,10 +53,10 @@ jobs:
         run: |
           gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "自编译版 $TAG" \
-            --notes "支持 Hysteria v1 节点的叠号自编译版（Windows NSIS + Android APK）。" \
+            --notes "支持 Hysteria v1 节点的叠号自编译版（Windows NSIS + Android APK）。APK 为 v2/v3 签名，arm64-v8a。" \
             out/*
       - name: Show release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag }}
-        run: gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name'
+        run: gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[] | "\(.name) \(.size)"'

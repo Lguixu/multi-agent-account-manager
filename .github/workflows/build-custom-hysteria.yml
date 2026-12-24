@@ -11,7 +11,7 @@ on:
         required: true
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   windows:
@@ -61,7 +61,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          persist-credentials: false
+          persist-credentials: true
       - uses: actions/setup-node@v6
         with:
           node-version: 22
@@ -149,6 +149,23 @@ jobs:
             base64 -w0 "$RUNNER_TEMP/build.keystore" > "$GITHUB_WORKSPACE/keystore-generated.b64"
             echo "本次使用临时生成的签名密钥（已作为 artifact 输出，便于下次固定）"
           fi
+      - name: Persist keystore to repo (first run only)
+        run: |
+          if [ -f .github/android-release.keystore.b64 ]; then
+            echo "仓库已有固定签名密钥，跳过"
+            exit 0
+          fi
+          if [ ! -f keystore-generated.b64 ]; then
+            echo "本次未生成新密钥，跳过"
+            exit 0
+          fi
+          mkdir -p .github
+          cp keystore-generated.b64 .github/android-release.keystore.b64
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .github/android-release.keystore.b64
+          git commit -m "ci: 固定安卓签名密钥（自用 sideload）" || true
+          git push || echo "推送失败（无写权限），签名密钥仍可从 artifact 取"
       - name: Build test APK
         if: env.APK_VARIANT == 'debug'
         run: |
@@ -185,10 +202,12 @@ jobs:
       - name: Sign release APK
         if: env.APK_VARIANT == 'release'
         run: |
+          set -euo pipefail
           umask 077
-          aligned="$RUNNER_TEMP/account-manager-aligned.apk"
           unsigned=$(find src-tauri/gen/android/app/build/outputs/apk -path '*/release/*-unsigned.apk' | head -n 1)
           : "${unsigned:?Missing unsigned APK}"
+          aligned="$RUNNER_TEMP/work-aligned-unsigned.apk"
+          signed="$RUNNER_TEMP/account-manager-release.apk"
           "$ANDROID_HOME/build-tools/$BUILD_TOOLS/zipalign" -P 16 -f 4 "$unsigned" "$aligned"
           "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" sign \
             --ks "$RUNNER_TEMP/build.keystore" --ks-key-alias diehao \
@@ -197,24 +216,35 @@ jobs:
             --v1-signing-enabled false \
             --v2-signing-enabled true \
             --v3-signing-enabled true \
-            --out "$RUNNER_TEMP/account-manager-release.apk" \
+            --out "$signed" \
             "$aligned"
+          rm -f "$aligned"
+          ls -l "$signed"
+          python3 - "$signed" <<'PY'
+          import sys, pathlib
+          data = pathlib.Path(sys.argv[1]).read_bytes()
+          if b"APK Sig Block 42" not in data[-1024*1024:]:
+              raise SystemExit("签名块缺失：输出 APK 未被 apksigner 签名")
+          print("签名块存在，APK 已签名")
+          PY
       - name: Verify APK signature
-        continue-on-error: true
+        if: env.APK_VARIANT == 'release'
         run: |
-          apk=$(find "$RUNNER_TEMP" -maxdepth 1 -name 'account-manager-*.apk' | head -n 1)
-          : "${apk:?Missing built APK}"
+          set -euo pipefail
+          apk="$RUNNER_TEMP/account-manager-release.apk"
+          : "${apk:?Missing signed APK}"
           {
             echo "### apksigner verify"
             echo '```'
-            "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$apk" 2>&1 || true
+            "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$apk"
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Check 16KB ELF alignment
+        if: env.APK_VARIANT == 'release'
         continue-on-error: true
         run: |
-          apk=$(find "$RUNNER_TEMP" -maxdepth 1 -name 'account-manager-*.apk' | head -n 1)
-          : "${apk:?Missing built APK}"
+          apk="$RUNNER_TEMP/account-manager-release.apk"
+          : "${apk:?Missing signed APK}"
           {
             echo "### ELF 16KB alignment"
             echo '```'
@@ -241,7 +271,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: android-${{ env.APK_VARIANT }}
-          path: ${{ runner.temp }}/account-manager-*.apk
+          path: ${{ runner.temp }}/account-manager-${{ env.APK_VARIANT }}.apk
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
         if: env.APK_VARIANT == 'release'
