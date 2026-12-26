@@ -758,6 +758,10 @@ Section Install
     nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "Get-Process -Name sing-box -ErrorAction SilentlyContinue | Where-Object { $$_.Path -ieq $\'$INSTDIR\sing-box.exe$\' } | Stop-Process -Force -ErrorAction SilentlyContinue"'
     Sleep 300
   ${EndIf}
+  ${If} ${FileExists} "$INSTDIR\mihomo.exe"
+    nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "Get-Process -Name mihomo -ErrorAction SilentlyContinue | Where-Object { $$_.Path -ieq $\'$INSTDIR\mihomo.exe$\' } | Stop-Process -Force -ErrorAction SilentlyContinue"'
+    Sleep 300
+  ${EndIf}
   File "${MAINBINARYSRCPATH}"
 
   ; Copy resources
@@ -896,6 +900,10 @@ Section Uninstall
 
   ${If} ${FileExists} "$INSTDIR\sing-box.exe"
     nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "Get-Process -Name sing-box -ErrorAction SilentlyContinue | Where-Object { $$_.Path -ieq $\'$INSTDIR\sing-box.exe$\' } | Stop-Process -Force -ErrorAction SilentlyContinue"'
+    Sleep 300
+  ${EndIf}
+  ${If} ${FileExists} "$INSTDIR\mihomo.exe"
+    nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "Get-Process -Name mihomo -ErrorAction SilentlyContinue | Where-Object { $$_.Path -ieq $\'$INSTDIR\mihomo.exe$\' } | Stop-Process -Force -ErrorAction SilentlyContinue"'
     Sleep 300
   ${EndIf}
 
