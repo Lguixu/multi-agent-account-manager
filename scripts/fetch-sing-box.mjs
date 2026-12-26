@@ -1,6 +1,7 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, copyFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join, resolve } from "node:path";
+import { readdirSync } from "node:fs";
 
 const SING_BOX_VERSION = "1.12.24";
 const TARGET_ASSETS = {
@@ -116,6 +117,69 @@ async function fetchBinaryForTarget(target, binDir) {
   }
 }
 
+
+const MIHOMO_VERSION = "1.19.36";
+
+function findFileRecursive(dir, predicate) {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      const found = findFileRecursive(full, predicate);
+      if (found) return found;
+    } else if (predicate(entry.name)) {
+      return full;
+    }
+  }
+  return null;
+}
+
+async function fetchMihomoForWindows(binDir) {
+  const destPath = join(binDir, "mihomo-x86_64-pc-windows-msvc.exe");
+  const stampPath = join(binDir, ".mihomo-version");
+  const stamped = existsSync(stampPath) ? readFileSync(stampPath, "utf8").trim() : "";
+  if (existsSync(destPath) && statSync(destPath).size > 10 * 1024 * 1024 && stamped === MIHOMO_VERSION) {
+    console.log(`[mihomo] already present (v${MIHOMO_VERSION}): ${destPath}`);
+    return;
+  }
+  const archive = `mihomo-windows-amd64-compatible-v${MIHOMO_VERSION}.zip`;
+  const url = `https://github.com/MetaCubeX/mihomo/releases/download/v${MIHOMO_VERSION}/${archive}`;
+  console.log(`[mihomo] downloading ${url}`);
+  const resp = await fetch(url, { redirect: "follow" });
+  if (!resp.ok) {
+    throw new Error(`Failed to download ${url}: HTTP ${resp.status}`);
+  }
+  const bytes = Buffer.from(await resp.arrayBuffer());
+  const tmpDir = join(binDir, ".tmp-mihomo");
+  rmSync(tmpDir, { recursive: true, force: true });
+  mkdirSync(tmpDir, { recursive: true });
+  const archivePath = join(tmpDir, archive);
+  writeFileSync(archivePath, bytes);
+  try {
+    try {
+      execFileSync("tar", ["-xf", archivePath, "-C", tmpDir], { stdio: "inherit" });
+    } catch {
+      execFileSync(
+        "powershell",
+        [
+          "-NoProfile",
+          "-Command",
+          `Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('${archivePath.replaceAll("'", "''")}', '${tmpDir.replaceAll("'", "''")}')`,
+        ],
+        { stdio: "inherit" }
+      );
+    }
+    const extracted = findFileRecursive(tmpDir, (n) => n.toLowerCase().startsWith("mihomo") && n.toLowerCase().endsWith(".exe"));
+    if (!extracted || !existsSync(extracted)) {
+      throw new Error("mihomo executable not found in archive");
+    }
+    copyFileSync(extracted, destPath);
+    writeFileSync(stampPath, `${MIHOMO_VERSION}\n`, "utf8");
+    console.log(`[mihomo] ready (v${MIHOMO_VERSION}): ${destPath}`);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   const targets = parseTargetsArg(process.argv.slice(2));
   if (targets.length === 0) {
@@ -126,6 +190,9 @@ async function main() {
   mkdirSync(binDir, { recursive: true });
   for (const target of targets) {
     await fetchBinaryForTarget(target, binDir);
+  }
+  if (targets.includes("x86_64-pc-windows-msvc")) {
+    await fetchMihomoForWindows(binDir);
   }
   if (process.platform === "darwin") {
     const arm64Bin = join(binDir, "sing-box-aarch64-apple-darwin");
