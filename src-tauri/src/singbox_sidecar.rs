@@ -2379,12 +2379,36 @@ mod desktop_runtime {
   use std::sync::{Mutex, OnceLock};
   use tauri::{AppHandle, Manager};
 
+  struct Hy2SidecarGuard {
+    child: Option<Child>,
+    temp_files: Vec<PathBuf>,
+  }
+
+  impl Hy2SidecarGuard {
+    fn empty() -> Self {
+      Self { child: None, temp_files: Vec::new() }
+    }
+  }
+
+  impl Drop for Hy2SidecarGuard {
+    fn drop(&mut self) {
+      if let Some(mut child) = self.child.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+      }
+      for path in &self.temp_files {
+        let _ = std::fs::remove_file(path);
+      }
+    }
+  }
+
   struct ManagedChild {
     config_hash: String,
     config_path: PathBuf,
     bin_path: PathBuf,
     ports: Vec<u16>,
     child: Child,
+    hy2_sidecar: Option<Hy2SidecarGuard>,
   }
 
   static SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -2581,6 +2605,230 @@ mod desktop_runtime {
     }
     drop(held);
     Ok(ports)
+  }
+
+  fn resolve_mihomo_binary() -> Option<PathBuf> {
+    let exe_name = if cfg!(windows) { "mihomo.exe" } else { "mihomo" };
+    if let Ok(current) = std::env::current_exe() {
+      if let Some(dir) = current.parent() {
+        let candidate = dir.join(exe_name);
+        if candidate.is_file() {
+          return Some(candidate);
+        }
+      }
+    }
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    if let Ok(entries) = std::fs::read_dir(manifest_dir.join("binaries")) {
+      for entry in entries.flatten() {
+        let path = entry.path();
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+          let is_win_bin = name.starts_with("mihomo-") && name.ends_with(".exe");
+          let is_unix_bin = name.starts_with("mihomo-") && !name.contains('.') && !cfg!(windows);
+          if (is_win_bin || is_unix_bin) && path.is_file() {
+            return Some(path);
+          }
+        }
+      }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+      for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(exe_name);
+        if candidate.is_file() {
+          return Some(candidate);
+        }
+      }
+    }
+    None
+  }
+
+  // hysteria2 outbound 改由内置 mihomo 子进程承载：部分线路的 QUIC 实现与 sing-box
+  // 握手不兼容，而 mihomo 可稳定连通。sing-box 侧仅替换为指向本地监听口的 socks
+  // 出站（保留原 tag），路由规则与 delay 测速 API 均无需改动；非 hy2 节点完全不动。
+  // 若 mihomo 不可用或启动超时，自动回退原 sing-box 配置，不影响其余节点。
+  fn wrap_hy2_config_with_mihomo(
+    mut cfg: Value,
+    work_dir: &PathBuf,
+    bypass_iface: Option<&str>,
+    label: &str,
+  ) -> (Value, Hy2SidecarGuard) {
+    let empty_fallback = |c: Value| (c, Hy2SidecarGuard::empty());
+    let Some(outbounds) = cfg.get("outbounds").and_then(|v| v.as_array()) else {
+      return empty_fallback(cfg);
+    };
+    let hy2_positions: Vec<usize> = outbounds
+      .iter()
+      .enumerate()
+      .filter(|(_, ob)| ob.get("type").and_then(|v| v.as_str()) == Some("hysteria2"))
+      .map(|(idx, _)| idx)
+      .collect();
+    if hy2_positions.is_empty() {
+      return empty_fallback(cfg);
+    }
+    let Some(bin) = resolve_mihomo_binary() else {
+      return empty_fallback(cfg);
+    };
+
+    let Ok(free_ports) = allocate_free_ports(hy2_positions.len() + 1) else {
+      return empty_fallback(cfg);
+    };
+    let mihomo_mixed_port = free_ports[0];
+
+    let mut m_proxies = Vec::new();
+    let mut m_listeners = Vec::new();
+    let mut replacements: Vec<(usize, u16)> = Vec::new();
+
+    for (i, pos) in hy2_positions.iter().enumerate() {
+      let ob = &outbounds[*pos];
+      let Some(server) = ob.get("server").and_then(|v| v.as_str()) else {
+        continue;
+      };
+      let port = ob.get("server_port").and_then(|v| v.as_u64()).unwrap_or(0);
+      if port == 0 {
+        continue;
+      }
+      let password = ob.get("password").and_then(|v| v.as_str()).unwrap_or("");
+      let pname = format!("HY2_NODE_{i}");
+      let mut mproxy = serde_json::Map::new();
+      mproxy.insert("name".to_string(), json!(pname));
+      mproxy.insert("type".to_string(), json!("hysteria2"));
+      mproxy.insert("server".to_string(), json!(server));
+      mproxy.insert("port".to_string(), json!(port));
+      mproxy.insert("password".to_string(), json!(password));
+      if let Some(tls) = ob.get("tls").and_then(|v| v.as_object()) {
+        if let Some(sni) = tls.get("server_name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+          mproxy.insert("sni".to_string(), json!(sni));
+        }
+        if let Some(insecure) = tls.get("insecure").and_then(|v| v.as_bool()) {
+          mproxy.insert("skip-cert-verify".to_string(), json!(insecure));
+        }
+        if let Some(alpn) = tls.get("alpn").filter(|v| v.is_array()) {
+          mproxy.insert("alpn".to_string(), alpn.clone());
+        }
+      }
+      if let Some(obfs) = ob.get("obfs").and_then(|v| v.as_object()) {
+        if let Some(otype) = obfs.get("type").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+          mproxy.insert("obfs".to_string(), json!(otype));
+          if let Some(opass) = obfs.get("password").and_then(|v| v.as_str()) {
+            mproxy.insert("obfs-password".to_string(), json!(opass));
+          }
+        }
+      }
+      let lp = free_ports[i + 1];
+      m_listeners.push(json!({
+        "name": format!("L{i}"),
+        "type": "mixed",
+        "port": lp,
+        "proxy": pname,
+      }));
+      m_proxies.push(Value::Object(mproxy));
+      replacements.push((*pos, lp));
+    }
+
+    if replacements.is_empty() {
+      return empty_fallback(cfg);
+    }
+
+    let mut mcfg = serde_json::Map::new();
+    mcfg.insert("mixed-port".to_string(), json!(mihomo_mixed_port));
+    mcfg.insert("allow-lan".to_string(), json!(false));
+    mcfg.insert("log-level".to_string(), json!("warning"));
+    if let Some(iface) = bypass_iface.filter(|s| !s.trim().is_empty()) {
+      mcfg.insert("interface-name".to_string(), json!(iface));
+    }
+    mcfg.insert("proxies".to_string(), Value::Array(m_proxies));
+    mcfg.insert("listeners".to_string(), Value::Array(m_listeners));
+
+    let seq = CONFIG_SEQ.fetch_add(1, Ordering::Relaxed);
+    let safe_label: String = label.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+    let mcfg_path = work_dir.join(format!("mihomo-hy2-{safe_label}-{seq}.yaml"));
+    let mlog_path = work_dir.join(format!("mihomo-hy2-{safe_label}-{seq}.log"));
+
+    let Ok(mcfg_bytes) = serde_json::to_vec_pretty(&Value::Object(mcfg)) else {
+      return empty_fallback(cfg);
+    };
+    if std::fs::write(&mcfg_path, mcfg_bytes).is_err() {
+      return empty_fallback(cfg);
+    }
+
+    let log_file = std::fs::OpenOptions::new()
+      .create(true)
+      .write(true)
+      .truncate(true)
+      .open(&mlog_path);
+    let Ok(log_file) = log_file else {
+      let _ = std::fs::remove_file(&mcfg_path);
+      return empty_fallback(cfg);
+    };
+
+    let mut cmd = Command::new(&bin);
+    cmd
+      .arg("-d")
+      .arg(work_dir)
+      .arg("-f")
+      .arg(&mcfg_path)
+      .stdin(Stdio::null())
+      .stdout(Stdio::null())
+      .stderr(Stdio::from(log_file));
+    #[cfg(windows)]
+    {
+      use std::os::windows::process::CommandExt;
+      const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+      cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = match cmd.spawn() {
+      Ok(c) => c,
+      Err(_) => {
+        let _ = std::fs::remove_file(&mcfg_path);
+        let _ = std::fs::remove_file(&mlog_path);
+        return empty_fallback(cfg);
+      }
+    };
+    #[cfg(windows)]
+    crate::platform::assign_child_to_kill_on_close_job(&child);
+
+    let mut all_ready = false;
+    for _ in 0..40 {
+      if let Ok(Some(_)) = child.try_wait() {
+        break;
+      }
+      let all_open = replacements.iter().all(|(_, lp)| {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], *lp));
+        std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok()
+      });
+      if all_open {
+        all_ready = true;
+        break;
+      }
+      std::thread::sleep(Duration::from_millis(100));
+    }
+
+    if !all_ready {
+      let _ = child.kill();
+      let _ = child.wait();
+      let _ = std::fs::remove_file(&mcfg_path);
+      let _ = std::fs::remove_file(&mlog_path);
+      return empty_fallback(cfg);
+    }
+
+    let temp_files = vec![mcfg_path, mlog_path];
+
+    if let Some(arr) = cfg.get_mut("outbounds").and_then(|v| v.as_array_mut()) {
+      for (pos, lp) in replacements {
+        if let Some(slot) = arr.get_mut(pos) {
+          if let Some(tag) = slot.get("tag").cloned() {
+            *slot = json!({
+              "type": "socks",
+              "tag": tag,
+              "server": "127.0.0.1",
+              "server_port": lp,
+              "version": "5",
+            });
+          }
+        }
+      }
+    }
+
+    (cfg, Hy2SidecarGuard { child: Some(child), temp_files })
   }
 
   fn spawn_singbox_process(bin: &PathBuf, config_path: &PathBuf) -> Result<Child, String> {
@@ -3192,7 +3440,7 @@ mod desktop_runtime {
       + chained_specs.len();
 
     let mut last_start_err: Option<String> = None;
-    let mut started_tuple: Option<(Vec<u16>, Option<u16>, Vec<u16>, PathBuf, Child)> = None;
+    let mut started_tuple: Option<(Vec<u16>, Option<u16>, Vec<u16>, PathBuf, Child, Hy2SidecarGuard)> = None;
     for attempt in 0..3 {
       let ports = allocate_free_ports(total_ports)?;
       let pool_ports = ports[..active_items.len()].to_vec();
@@ -3226,6 +3474,7 @@ mod desktop_runtime {
       );
       let seq = CONFIG_SEQ.fetch_add(1, Ordering::Relaxed);
       let cfg_path = rt_dir.join(format!("sing-box-runtime-{seq}.json"));
+      let (cfg_json, hy2_guard) = wrap_hy2_config_with_mihomo(cfg_json, &rt_dir, bypass_iface.as_deref(), "runtime");
       let cfg_bytes =
         serde_json::to_vec_pretty(&cfg_json).map_err(|e| format!("序列化 sing-box 配置失败: {e}"))?;
       std::fs::write(&cfg_path, cfg_bytes)
@@ -3249,11 +3498,11 @@ mod desktop_runtime {
         }
         continue;
       }
-      started_tuple = Some((pool_ports, relay_port, chain_ports, cfg_path, child));
+      started_tuple = Some((pool_ports, relay_port, chain_ports, cfg_path, child, hy2_guard));
       break;
     }
 
-    let Some((pool_ports, relay_port, chain_ports, cfg_path, mut child)) = started_tuple else {
+    let Some((pool_ports, relay_port, chain_ports, cfg_path, mut child, hy2_guard)) = started_tuple else {
       return Err(last_start_err.unwrap_or_else(|| "启动 sing-box 内核失败".to_string()));
     };
     let _ = spawn_stderr_drainer(&mut child, true);
@@ -3308,6 +3557,7 @@ mod desktop_runtime {
           bin_path: bin,
           ports: all_ports,
           child,
+          hy2_sidecar: Some(hy2_guard),
         })
       })
     };
@@ -3353,7 +3603,9 @@ mod desktop_runtime {
       enable_ipv6,
     );
     let seq = CONFIG_SEQ.fetch_add(1, Ordering::Relaxed);
-    let cfg_path = runtime_dir(app)?.join(format!("sing-box-chain-test-{seq}.json"));
+    let rt_dir = runtime_dir(app)?;
+    let (cfg_json, _hy2_guard) = wrap_hy2_config_with_mihomo(cfg_json, &rt_dir, bypass_iface.as_deref(), "chain");
+    let cfg_path = rt_dir.join(format!("sing-box-chain-test-{seq}.json"));
     let cfg_bytes =
       serde_json::to_vec_pretty(&cfg_json).map_err(|e| format!("序列化链式测速配置失败: {e}"))?;
     std::fs::write(&cfg_path, cfg_bytes)
@@ -3445,6 +3697,7 @@ mod desktop_runtime {
       enable_ipv6,
     );
     let seq = CONFIG_SEQ.fetch_add(1, Ordering::Relaxed);
+    let (cfg_json, _hy2_guard) = wrap_hy2_config_with_mihomo(cfg_json, &rt_dir, bypass_iface.as_deref(), "node");
     let cfg_path = rt_dir.join(format!("sing-box-node-test-{seq}.json"));
     let cfg_bytes =
       serde_json::to_vec_pretty(&cfg_json).map_err(|e| format!("序列化节点测速配置失败: {e}"))?;
@@ -3543,6 +3796,7 @@ mod desktop_runtime {
       .ok_or_else(|| "分配本地测速端口失败".to_string())?;
     let cfg_json = build_singbox_test_config(&valid_nodes, clash_api_port, bypass_iface, enable_ipv6);
     let seq = CONFIG_SEQ.fetch_add(1, Ordering::Relaxed);
+    let (cfg_json, _hy2_guard) = wrap_hy2_config_with_mihomo(cfg_json, &rt_dir, bypass_iface, "batch");
     let cfg_path = rt_dir.join(format!("sing-box-test-{seq}.json"));
     let cfg_bytes =
       serde_json::to_vec_pretty(&cfg_json).map_err(|e| format!("序列化测速配置失败: {e}"))?;
@@ -3703,6 +3957,7 @@ mod desktop_runtime {
       let cfg_json =
         build_singbox_config_full(&entries, None, None, &[], bypass_iface, enable_ipv6);
       let seq = CONFIG_SEQ.fetch_add(1, Ordering::Relaxed);
+      let (cfg_json, _hy2_guard) = wrap_hy2_config_with_mihomo(cfg_json, &rt_dir, bypass_iface, "target");
       let cfg_path = rt_dir.join(format!("sing-box-target-test-{seq}.json"));
       let cfg_bytes =
         serde_json::to_vec_pretty(&cfg_json).map_err(|e| format!("序列化目标站测速配置失败: {e}"))?;
