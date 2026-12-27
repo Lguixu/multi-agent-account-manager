@@ -1,0 +1,33 @@
+name: Publish Windows NSIS Artifact to Release
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish-hy2-artifact.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download existing NSIS artifact and create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh api repos/$REPO/actions/artifacts/17922997018/zip > artifact.zip
+          mkdir -p out
+          unzip -o artifact.zip -d out
+          ls -la out
+          cp out/*-setup.exe diehao-hy2-mihomo-setup.exe
+          gh release delete custom-hy2-mihomo --repo "$REPO" --yes --cleanup-tag || true
+          gh release create custom-hy2-mihomo --repo "$REPO" --target main \
+            --title "叠号魔改：内置 mihomo 兼容 Hysteria2（桌面版）" \
+            --notes "内置官方 mihomo v1.19.36 子进程专门承载 Hysteria2 出站，修复部分 Hysteria2 线路在 sing-box 1.12.24 下握手超时的问题；其他协议（Hysteria v1 / AnyTLS / VLESS / SOCKS5 / HTTP 等）继续由原 sing-box 原生处理。仅 Windows 桌面版。" \
+            diehao-hy2-mihomo-setup.exe
+          ls -lh diehao-hy2-mihomo-setup.exe
