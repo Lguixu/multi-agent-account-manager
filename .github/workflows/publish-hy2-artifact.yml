@@ -20,7 +20,7 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          gh api repos/$REPO/actions/artifacts/17922997018/zip > artifact.zip
+          gh api repos/$REPO/actions/artifacts/17946587211/zip > artifact.zip
           mkdir -p out
           unzip -o artifact.zip -d out
           ls -la out
